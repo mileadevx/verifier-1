@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import {
   Button,
   Col,
@@ -8,6 +8,7 @@ import {
   Row,
   Spinner,
   Table,
+  Alert,
 } from "react-bootstrap";
 import { SubmitHandler, useForm } from "react-hook-form";
 
@@ -19,11 +20,37 @@ import {
 import { GameResult, VerificationValues } from "./verifier.worker";
 import bablogo from "../icons/bablogo.png";
 
+const API_BASE =
+  import.meta.env.VITE_API_URL ||
+  (window.location.origin.includes("localhost")
+    ? "http://localhost:9110"
+    : `${window.location.origin.replace(/:\d+$/, "")}:9110`);
+
+type TopValue = { value: number; prob: number; count: number };
+type WindowStats = {
+  count: number;
+  mean: number;
+  stddev: number;
+  min: number;
+  max: number;
+  p50: number;
+  p90: number;
+  p99: number;
+  topValues: TopValue[];
+};
+
+type StatsResponse = {
+  windows: Record<string, WindowStats>;
+};
+
 export default function Verifier() {
   const [results, setResults] = useState<Array<GameResult>>([]);
   const [terminatingHash, setTerminatingHash] = useState<string | null>(null);
   const [isLoadingResults, setIsLoadingResults] = useState(false);
   const [isLoadingFinalHash, setIsLoadingFinalHash] = useState(false);
+  const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [isLoadingStats, setIsLoadingStats] = useState(false);
 
   const workerRef = useRef<Worker | null>();
 
@@ -35,6 +62,26 @@ export default function Verifier() {
       }
     };
   }, []);
+
+  const fetchStats = useCallback(async () => {
+    setIsLoadingStats(true);
+    setStatsError(null);
+    try {
+      const res = await fetch(`${API_BASE}/stats?windows=1000,10000`);
+      if (!res.ok) throw new Error(`stats http ${res.status}`);
+      const json = (await res.json()) as StatsResponse;
+      setStats(json);
+    } catch (err: any) {
+      console.error(err);
+      setStatsError(err?.message || "failed to load stats");
+    } finally {
+      setIsLoadingStats(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchStats();
+  }, [fetchStats]);
 
   const params = new URLSearchParams(window.location.search);
 
@@ -97,6 +144,13 @@ export default function Verifier() {
   // we need to prevent the UI from dynamically updating when changing the game number. (Only update when we click the submit button.)
   const isCurrentChain = results[0]?.id > PREV_CHAIN_LENGTH;
   const isLoading = isLoadingResults || isLoadingFinalHash;
+
+  const windows = useMemo(() => {
+    if (!stats) return [] as Array<[string, WindowStats]>;
+    return Object.entries(stats.windows || {}).sort(
+      ([a], [b]) => Number(a) - Number(b)
+    );
+  }, [stats]);
 
   return (
     <Container fluid className="p-4">
@@ -308,6 +362,85 @@ export default function Verifier() {
               </div>
             )
           )}
+        </Col>
+      </Row>
+
+      <Row className="mt-4">
+        <Col>
+          <h4>Recent bust distribution & most probable next values</h4>
+          <p className="text-muted">
+            Empirical stats over the latest 1k and 10k busts. "Most probable
+            next 100" is just the top-frequency multipliers (2 decimal bucket)
+            observed in the window.
+          </p>
+          <div className="d-flex align-items-center gap-2 mb-2">
+            <Button size="sm" onClick={() => void fetchStats()} disabled={isLoadingStats}>
+              Refresh stats
+            </Button>
+            {isLoadingStats && <Spinner animation="border" size="sm" />}
+            {statsError && <Alert variant="danger" className="mb-0">{statsError}</Alert>}
+          </div>
+
+          {windows.map(([windowSize, data]) => (
+            <div key={windowSize} className="mb-4">
+              <h5 className="mb-2">Last {windowSize} games</h5>
+              {!data?.count ? (
+                <div className="text-muted">No data yet.</div>
+              ) : (
+                <>
+                  <Table size="sm" bordered responsive>
+                    <thead>
+                      <tr>
+                        <th>Count</th>
+                        <th>Mean</th>
+                        <th>Stddev</th>
+                        <th>Min</th>
+                        <th>Max</th>
+                        <th>P50</th>
+                        <th>P90</th>
+                        <th>P99</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>{data.count}</td>
+                        <td>{data.mean.toFixed(2)}x</td>
+                        <td>{data.stddev.toFixed(2)}</td>
+                        <td>{data.min.toFixed(2)}x</td>
+                        <td>{data.max.toFixed(2)}x</td>
+                        <td>{data.p50.toFixed(2)}x</td>
+                        <td>{data.p90.toFixed(2)}x</td>
+                        <td>{data.p99.toFixed(2)}x</td>
+                      </tr>
+                    </tbody>
+                  </Table>
+
+                  <div style={{ maxHeight: 320, overflowY: "auto" }}>
+                    <Table size="sm" bordered responsive>
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Bust (x)</th>
+                          <th>Probability</th>
+                          <th>Count</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.topValues.map((entry, idx) => (
+                          <tr key={`${entry.value}-${idx}`}>
+                            <td>{idx + 1}</td>
+                            <td>{entry.value.toFixed(2)}x</td>
+                            <td>{(entry.prob * 100).toFixed(2)}%</td>
+                            <td>{entry.count}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </Table>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
         </Col>
       </Row>
     </Container>
